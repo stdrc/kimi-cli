@@ -40,11 +40,62 @@ jobs:
         with:
           version: "0.8.5"
 
+      - name: Import Apple code signing certificate
+        if: contains(matrix.target, 'apple-darwin')
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euxo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/kimi-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/apple_cert.p12"
+          security create-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$KEYCHAIN_PATH"
+          # make sure our keychain is preferred while keeping the defaults
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERTIFICATE_PASSWORD" "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+          echo "SIGNING_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
       - name: Prepare building environment
         run: make prepare
 
       - name: Build standalone binary
         run: make build
+
+      - name: Code sign macOS binary
+        if: contains(matrix.target, 'apple-darwin')
+        env:
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euxo pipefail
+          codesign --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" dist/kimi
+          codesign --verify --deep --strict --verbose dist/kimi
+
+      - name: Notarize macOS binary
+        if: contains(matrix.target, 'apple-darwin')
+        env:
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_PRIVATE_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          set -euxo pipefail
+          ZIP_PATH="$RUNNER_TEMP/kimi-notarize.zip"
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          ditto -c -k --keepParent dist/kimi "$ZIP_PATH"
+          echo "$APPLE_NOTARY_PRIVATE_KEY" | base64 --decode > "$KEY_PATH"
+          xcrun notarytool submit "$ZIP_PATH" \
+            --key "$KEY_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait
+          xcrun stapler staple dist/kimi
+          rm -f "$ZIP_PATH" "$KEY_PATH"
 
       - name: Package artifact
         shell: bash
